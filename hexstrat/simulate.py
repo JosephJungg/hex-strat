@@ -2,6 +2,12 @@
 
 Usage:
     python -m hexstrat.simulate --games 100 --seed 42 --out data/raw
+    python -m hexstrat.simulate --games 100 --run-id 20261205T000000 --out data/raw
+
+Run ID: random unless --run-id is given. A fixed run ID makes the run safe to
+retry (Airflow): a rerun overwrites the same four files instead of adding a run.
+Seed: --seed if given, else derived from --run-id (so each run gets new games but
+a retry gets the same ones), else 42.
 
 Writes, per run:
     <out>/moves_<run_id>.parquet        one row per move (see MOVE_COLUMNS)
@@ -13,8 +19,10 @@ Writes, per run:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -33,6 +41,9 @@ from catanatron.state_functions import (
 )
 
 RESOURCES = ["WOOD", "BRICK", "SHEEP", "WHEAT", "ORE"]
+
+DEFAULT_SEED = 42
+RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}")  # used in file names and SQL filters
 
 BOT_TYPES = {
     "R": RandomPlayer,
@@ -145,11 +156,32 @@ def play_and_log(game: Game, run_id: str) -> tuple[list[dict], Color | None]:
     return rows, winner
 
 
-def simulate(num_games: int, seed: int, lineup: list[str], out_dir: Path) -> RunRecord:
+def check_run_id(run_id: str) -> str:
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError(f"run_id must be 1-64 letters, digits, '_' or '-', got {run_id!r}")
+    return run_id
+
+
+def seed_from_run_id(run_id: str) -> int:
+    """Stable across processes, unlike hash(), which is salted per process for strings."""
+    return int(hashlib.sha256(run_id.encode()).hexdigest()[:8], 16)
+
+
+def resolve_seed(seed: int | None, run_id: str | None) -> int:
+    if seed is not None:
+        return seed
+    if run_id is not None:
+        return seed_from_run_id(run_id)
+    return DEFAULT_SEED
+
+
+def simulate(
+    num_games: int, seed: int, lineup: list[str], out_dir: Path, run_id: str | None = None
+) -> RunRecord:
     if len(lineup) != 4 or any(b not in BOT_TYPES for b in lineup):
         raise ValueError(f"lineup must be 4 of {sorted(BOT_TYPES)}, got {lineup}")
 
-    run_id = uuid.uuid4().hex[:12]
+    run_id = check_run_id(run_id) if run_id is not None else uuid.uuid4().hex[:12]
     record = RunRecord(
         run_id=run_id,
         lineup=lineup,
@@ -189,12 +221,14 @@ def simulate(num_games: int, seed: int, lineup: list[str], out_dir: Path) -> Run
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--games", type=int, default=100)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--seed", type=int, default=None, help=f"default: derived from --run-id, else {DEFAULT_SEED}")
     parser.add_argument("--lineup", default="R,W,R,R", help="4 bot codes: R=random, W=weighted random")
     parser.add_argument("--out", type=Path, default=Path("data/raw"))
+    parser.add_argument("--run-id", default=None, help="fixed run ID for retry-safe runs; default: random")
     args = parser.parse_args()
 
-    record = simulate(args.games, args.seed, args.lineup.split(","), args.out)
+    seed = resolve_seed(args.seed, args.run_id)
+    record = simulate(args.games, seed, args.lineup.split(","), args.out, run_id=args.run_id)
     print(json.dumps(asdict(record), indent=2))
 
 

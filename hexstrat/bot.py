@@ -4,6 +4,9 @@ Usage:
     python -m hexstrat.bot --games 2000 --opponents R --scorer artifacts/placement_scorer.json
 
 Reports the bot's win rate with a 95% confidence interval. With 4 players, chance is 25%.
+
+Quality gate: with --min-ci-low X, exits with status 1 if the lower end of the 95%
+interval is below X, so a pipeline (Airflow) run fails instead of shipping a bad scorer.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import argparse
 import json
 import math
 import random
+import sys
 from pathlib import Path
 
 from catanatron import ActionType, Color, Game, Player, RandomPlayer
@@ -77,9 +81,17 @@ def main() -> None:
     parser.add_argument("--opponents", choices=sorted(OPPONENTS), default="R")
     parser.add_argument("--seed", type=int, default=123)
     parser.add_argument("--scorer", type=Path, default=Path("artifacts/placement_scorer.json"))
+    parser.add_argument("--min-ci-low", type=float, default=None, help="fail if the CI's lower end is below this")
     args = parser.parse_args()
     result = evaluate(PlacementScorer.load(args.scorer), args.games, args.opponents, args.seed)
     print(json.dumps(result, indent=2))
+    if args.min_ci_low is not None and not passes_gate(result, args.min_ci_low):
+        print(f"FAIL: CI lower end {result['ci95'][0]} < required {args.min_ci_low}", file=sys.stderr)
+        sys.exit(1)
+
+
+def passes_gate(result: dict, min_ci_low: float) -> bool:
+    return result["ci95"][0] >= min_ci_low
 
 
 if __name__ == "__main__":

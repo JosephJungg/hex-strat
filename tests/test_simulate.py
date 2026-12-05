@@ -43,3 +43,30 @@ def test_same_seed_reproduces_moves(tmp_path):
     _, b = _run(tmp_path / "b", seed=11, games=3)
     cols = [c for c in MOVE_COLUMNS if c not in ("run_id", "game_id")]
     pd.testing.assert_frame_equal(a[cols], b[cols])
+
+
+def test_fixed_run_id_overwrites_instead_of_adding(tmp_path):
+    first = simulate(2, 3, ["R", "W", "R", "R"], tmp_path, run_id="dag_test")
+    a = pd.read_parquet(tmp_path / "moves_dag_test.parquet")
+    second = simulate(2, 3, ["R", "W", "R", "R"], tmp_path, run_id="dag_test")
+    b = pd.read_parquet(tmp_path / "moves_dag_test.parquet")
+    assert first.run_id == second.run_id == "dag_test"
+    assert len(list(tmp_path.iterdir())) == 4  # same 4 files, not 8
+    cols = [c for c in MOVE_COLUMNS if c != "game_id"]  # Catanatron game ids are random
+    pd.testing.assert_frame_equal(a[cols], b[cols])
+
+
+def test_seed_resolution():
+    from hexstrat.simulate import DEFAULT_SEED, resolve_seed, seed_from_run_id
+
+    assert resolve_seed(7, "anything") == 7
+    assert resolve_seed(None, "20261205T000000") == seed_from_run_id("20261205T000000")
+    assert seed_from_run_id("a") != seed_from_run_id("b")
+    assert resolve_seed(None, None) == DEFAULT_SEED
+
+
+def test_rejects_unsafe_run_id(tmp_path):
+    import pytest
+
+    with pytest.raises(ValueError):
+        simulate(1, 1, ["R", "W", "R", "R"], tmp_path, run_id="../escape")

@@ -230,3 +230,10 @@ dbt/dbt_packages/
 logs/
 artifacts/
 dbt/.user.yml
+
+# macOS
+.DS_Store
+
+# Airflow: separate venv and local state (metadata DB, logs, generated config)
+.venv-airflow/
+airflow_home/
