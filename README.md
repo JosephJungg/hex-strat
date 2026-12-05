@@ -44,7 +44,7 @@ One thin path from simulation to a bot that plays, run from the repo root:
 
 ```bash
 .venv/bin/python -m hexstrat.simulate --games 1000 --seed 42 --out data/raw   # ~18 s
-.venv/bin/python -m hexstrat.load                                             # Parquet -> DuckDB raw schema
+.venv/bin/python -m hexstrat.load                                             # Parquet -> DuckDB raw schema (full refresh; --run-id loads one run)
 (cd dbt && ../.venv/bin/dbt build --profiles-dir .)                            # models + 21 tests
 .venv/bin/python -m hexstrat.scorer                                           # train, report held-out metrics
 .venv/bin/python -m hexstrat.bot --games 2000 --opponents R                   # win rate with 95% CI
@@ -98,7 +98,49 @@ export SNOWFLAKE_PRIVATE_KEY_PATH="$HOME/.snowflake/rsa_key.p8"
 
 **Result on the 10,000-game run:** the raw tables match DuckDB row for row (8,447,807 moves, 1,140,000 tile rows, 180,000 port rows), all 26 models and tests pass, and `fct_opening_placements` matches the DuckDB build exactly on row count and column totals.
 
-Not yet in the cloud: raw files go through Snowflake's internal stage rather than Azure Blob Storage, and runs are started by hand rather than by Airflow.
+Not yet in the cloud: raw files go through Snowflake's internal stage rather than Azure Blob Storage.
+
+## Orchestration with Airflow
+
+`dags/hexstrat_pipeline.py` runs the whole pipeline as one DAG:
+
+```
+simulate ─► load_duckdb ─► dbt_build ─► train_scorer ─► evaluate_bot
+        └─► snowflake_enabled ─► load_snowflake ─► dbt_build_snowflake
+```
+
+| Param | Default | Meaning |
+| --- | --- | --- |
+| `games` | 1000 | Games to simulate in this run |
+| `lineup` | `R,W,R,R` | Bots for the simulated games |
+| `bot_games`, `opponents` | 500, `R` | Evaluation games for the quality gate |
+| `min_ci_low` | 0.30 | The run fails if the bot's 95% CI lower end is below this (chance is 0.25) |
+| `snowflake` | false | Also load and build on Snowflake; otherwise that branch is skipped |
+| `raw_dir`, `db`, `scorer` | `data/raw`, `warehouse/hexstrat.duckdb`, `artifacts/placement_scorer.json` | Paths, relative to the repo root |
+
+**Retries can't duplicate data.** Airflow retries failed tasks, so every task is safe to run twice:
+
+- The run ID comes from the DAG run's `run_after` time (`20261205T213749`), so a retried task reuses it. `simulate --run-id` overwrites the same four files, and the seed is derived from the run ID with SHA-256: a retry replays the same games, while the next run gets new ones.
+- `load --run-id` deletes that run's rows and inserts its files in one transaction, after checking that each table's row count for the run matches its file. A mismatch rolls the whole load back and fails the task.
+- `max_active_runs=1`, since DuckDB allows one writer at a time.
+- `load_snowflake` is a full refresh (`create or replace`), so it's retry-safe as is.
+
+**Quality gate.** `evaluate_bot` runs `hexstrat.bot --min-ci-low`, which exits with status 1 when the win-rate interval's lower end is below the threshold. A retrained scorer that plays worse fails the run.
+
+**Verified** with `dags test` against a separate warehouse, 1,000 games per run: all five DuckDB tasks succeeded and both Snowflake tasks were skipped. dbt passed 26 of 26, the scorer's held-out AUC was 0.68, and the bot won 73% of 300 games against random bots. Loading the same run again left exactly the same rows (842,482 moves), and a second DAG run added a second run with its own seed. The Snowflake branch hasn't been run from Airflow yet.
+
+### Setup
+
+Airflow 3.4 runs in its own venv, `.venv-airflow`. Airflow pins hundreds of dependencies, which would clash with the pipeline's pins (dbt, pandas), so DAG tasks call the pipeline through `.venv/bin/python` instead of importing it into Airflow.
+
+```bash
+python3.13 -m venv .venv-airflow
+.venv-airflow/bin/pip install -r requirements-airflow.txt     # pins Airflow against its constraints file
+scripts/airflow.sh db migrate                                 # one-time: create the metadata DB
+scripts/airflow.sh standalone                                 # scheduler + UI on http://localhost:8080
+```
+
+`scripts/airflow.sh` wraps the `airflow` CLI with project settings: `AIRFLOW_HOME=airflow_home/` (metadata DB, logs and config; gitignored), DAGs read from `dags/`, example DAGs off. `standalone` prints the admin password on first start. `scripts/airflow.sh dags test <dag_id>` runs a whole DAG in one process without the scheduler.
 
 ## Data quality
 

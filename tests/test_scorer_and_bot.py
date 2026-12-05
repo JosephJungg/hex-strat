@@ -48,3 +48,11 @@ def test_bot_picks_highest_scoring_opening_spot():
 def test_wilson_interval_contains_rate():
     low, high = wilson_interval(500, 2000)
     assert low < 0.25 < high
+
+
+def test_quality_gate_uses_ci_lower_end():
+    from hexstrat.bot import passes_gate
+
+    result = {"win_rate": 0.40, "ci95": [0.30, 0.50]}
+    assert passes_gate(result, 0.25)
+    assert not passes_gate(result, 0.35)  # point estimate clears it, the interval doesn't
