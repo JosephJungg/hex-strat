@@ -13,3 +13,4 @@ dbt-snowflake==1.12.5
 snowflake-connector-python==5.2.0
 jupyterlab==4.6.6
 matplotlib==3.11.2
+scikit-learn==1.9.1

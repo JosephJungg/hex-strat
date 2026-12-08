@@ -1,6 +1,6 @@
-"""hex-strat pipeline: simulate games, load, build with dbt, retrain the scorer, gate on bot win rate.
+"""hex-strat pipeline: simulate games, load, build with dbt, retrain the placement model, gate on bot win rate.
 
-    simulate ─► load_duckdb ─► dbt_build ─► train_scorer ─► evaluate_bot
+    simulate ─► load_duckdb ─► dbt_build ─► train_model ─► evaluate_bot
             └─► snowflake_enabled ─► load_snowflake ─► dbt_build_snowflake   (param: snowflake)
 
 Every task shells out to the pipeline's own venv (.venv/bin/python); Airflow runs in
@@ -35,7 +35,7 @@ ENV = {
     "LINEUP": "{{ params.lineup }}",
     "RAW_DIR": "{{ params.raw_dir }}",
     "DB": "{{ params.db }}",
-    "SCORER": "{{ params.scorer }}",
+    "MODEL": "{{ params.model }}",
     "BOT_GAMES": "{{ params.bot_games }}",
     "OPPONENTS": "{{ params.opponents }}",
     "MIN_CI_LOW": "{{ params.min_ci_low }}",
@@ -64,10 +64,12 @@ with DAG(
         "lineup": Param("R,W,R,R", type="string", pattern=r"^[RW](,[RW]){3}$"),
         "raw_dir": Param("data/raw", type="string", description="relative to the repo root"),
         "db": Param("warehouse/hexstrat.duckdb", type="string", description="relative to the repo root"),
-        "scorer": Param("artifacts/placement_scorer.json", type="string"),
+        "model": Param("artifacts/placement_model.joblib", type="string"),
         "bot_games": Param(500, type="integer", minimum=50, description="evaluation games for the gate"),
         "opponents": Param("R", enum=["R", "W"]),
-        "min_ci_low": Param(0.30, type="number", minimum=0, maximum=1,
+        # The old one-spot scorer won 76.3% against random bots; 0.70 fails a model that
+        # falls clearly below it. Lower it when trying the DAG on a small warehouse.
+        "min_ci_low": Param(0.70, type="number", minimum=0, maximum=1,
                             description="fail if the bot's 95% CI lower end is below this (chance = 0.25)"),
         "snowflake": Param(False, type="boolean", description="also load and build on Snowflake"),
     },
@@ -87,14 +89,14 @@ with DAG(
         'case "$DB" in /*) ABS_DB="$DB" ;; *) ABS_DB="$REPO/$DB" ;; esac; '
         'cd dbt && HEXSTRAT_DB="$ABS_DB" ../.venv/bin/dbt build --profiles-dir .',
     )
-    train_scorer = bash(
-        "train_scorer",
-        f'{PY} -m hexstrat.scorer --db "$DB" --out "$SCORER"',
+    train_model = bash(
+        "train_model",
+        f'{PY} -m hexstrat.model --db "$DB" --out "$MODEL"',
     )
     evaluate_bot = bash(
         "evaluate_bot",
         f'{PY} -m hexstrat.bot --games "$BOT_GAMES" --opponents "$OPPONENTS" '
-        '--scorer "$SCORER" --min-ci-low "$MIN_CI_LOW"',
+        '--model "$MODEL" --min-ci-low "$MIN_CI_LOW"',
     )
 
     check_snowflake = ShortCircuitOperator(task_id="snowflake_enabled", python_callable=snowflake_enabled)
@@ -106,5 +108,5 @@ with DAG(
         "cd dbt && ../.venv/bin/dbt build --target snowflake --profiles-dir . --target-path target/snowflake",
     )
 
-    simulate >> load_duckdb >> dbt_build >> train_scorer >> evaluate_bot
+    simulate >> load_duckdb >> dbt_build >> train_model >> evaluate_bot
     simulate >> check_snowflake >> load_snowflake >> dbt_build_snowflake

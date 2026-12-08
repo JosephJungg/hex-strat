@@ -13,3 +13,24 @@ models:
                 values: [1, 2]
       - name: pips
         tests: [not_null]
+  - name: fct_player_openings
+    description: One row per player per finished game, with both opening settlements as a pair; training data for hexstrat.model.
+    columns:
+      - name: game_id
+        tests: [not_null]
+      - name: player
+        tests: [not_null]
+      - name: seat
+        tests:
+          - accepted_values:
+              arguments:
+                values: [0, 1, 2, 3]
+      - name: won
+        tests: [not_null]
+      - name: pips_total
+        tests: [not_null]
+      - name: n_resources
+        tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5]
