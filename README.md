@@ -45,9 +45,9 @@ One thin path from simulation to a bot that plays, run from the repo root:
 ```bash
 .venv/bin/python -m hexstrat.simulate --games 1000 --seed 42 --out data/raw   # ~18 s
 .venv/bin/python -m hexstrat.load                                             # Parquet -> DuckDB raw schema (full refresh; --run-id loads one run)
-(cd dbt && ../.venv/bin/dbt build --profiles-dir .)                            # models + 21 tests
-.venv/bin/python -m hexstrat.scorer                                           # train, report held-out metrics
-.venv/bin/python -m hexstrat.bot --games 2000 --opponents R                   # win rate with 95% CI
+(cd dbt && ../.venv/bin/dbt build --profiles-dir .)                            # models + tests
+.venv/bin/python -m hexstrat.model                                            # train, report held-out metrics
+.venv/bin/python -m hexstrat.bot --games 2000 --opponents R --model artifacts/placement_model.joblib   # win rate with 95% CI
 ```
 
 | Stage | What it does |
@@ -56,12 +56,41 @@ One thin path from simulation to a bot that plays, run from the repo root:
 | `stg_*` (dbt) | Typed staging views over raw tables; `stg_moves` also cleans faulty input (see Data quality) |
 | `int_node_features` (dbt) | Per game and node: total pips, distinct resources, pips per resource, port |
 | `fct_opening_placements` (dbt) | One row per opening settlement in finished games, with its features and `won` |
-| `hexstrat.scorer` | Smoothed win rate by (pips, distinct resources); train/test split by `game_id` |
-| `hexstrat.bot` | Picks the best-scoring opening spot, plays randomly afterwards |
+| `fct_player_openings` (dbt) | One row per player per finished game: both settlements as a pair (total and weaker spot's pips, pips per resource, resources covered, ports, seat) |
+| `hexstrat.model` | Gradient-boosted trees on the pairs, picked over logistic regression by cross-validation; train/test split by `game_id` |
+| `hexstrat.bot` | `PairModelBot`: picks its two opening settlements as the best-scoring pair, plays randomly afterwards |
+| `hexstrat.scorer` | The earlier baseline: smoothed win rate by (pips, distinct resources) for one spot at a time; `--scorer` runs it in the bot |
 
-The bot computes node features in Python (`hexstrat/features.py`) while training data computes them in SQL; `tests/test_features.py` runs dbt and checks both agree.
+The bot computes features in Python (`hexstrat/features.py`, `hexstrat/model.py`) while training data computes them in SQL. `tests/test_features.py` and `tests/test_model.py` run dbt and check both agree, for single spots and for pairs.
 
-### Results (10,000 simulated games, seed 42)
+### Placement model results (10,000 simulated games, seed 42)
+
+**Why pairs:** the two opening settlements work together. Among random-bot players, a pair that covers all five resources won 65% of games; a pair on a single resource, 1%.
+
+**Training rows:** random-bot players only. The bot plays randomly after its opening, so they're the population it belongs to; the weighted-random bot wins 44% of games wherever it settles, which would teach the model about the bot rather than the spots.
+
+**Offline**, on the same 6,135 held-out player-games (2,045 games) for both:
+
+| | AUC | Log loss |
+| --- | --- | --- |
+| Pair model (gradient boosting) | **0.827** | **0.365** |
+| Old scorer (mean of its two spots) | 0.790 | 0.435 |
+| Always predict the base rate | 0.5 | 0.478 |
+
+Cross-validated log loss on the training games: 0.373 for gradient boosting, 0.378 for logistic regression.
+
+**In games** (2,000 each, evaluation seed 123, both bots run the same day):
+
+| Opponents | Pair model bot | Old scorer bot |
+| --- | --- | --- |
+| 3 random bots | **89.9%** (95% CI 88.5–91.1%) | 77.2% (75.3–79.0%) |
+| 3 weighted-random bots | **66.5%** (64.4–68.5%) | 53.1% (50.9–55.3%) |
+
+The intervals don't overlap against either opponent type.
+
+**Choosing the first settlement** is the hard part: its partner isn't placed yet. The bot scores every pair of legal, non-adjacent spots in one batch (about 2,700 per decision) and takes the first spot of the best pair. That's optimistic, since opponents place in between and could take the partner. Random opponents rarely do; against stronger ones, averaging over a spot's top few partners would be safer.
+
+### Earlier scorer results (10,000 simulated games, seed 42)
 
 - Spot quality predicts winning: opening spots touching 13+ pips belonged to the eventual winner 50% of the time; spots touching no numbers, 4%.
 - Scorer on 2,045 held-out games (trained on 7,954): AUC 0.69, log loss 0.520 vs 0.562 for always predicting 25%.
@@ -105,7 +134,7 @@ Not yet in the cloud: raw files go through Snowflake's internal stage rather tha
 `dags/hexstrat_pipeline.py` runs the whole pipeline as one DAG:
 
 ```
-simulate ─► load_duckdb ─► dbt_build ─► train_scorer ─► evaluate_bot
+simulate ─► load_duckdb ─► dbt_build ─► train_model ─► evaluate_bot
         └─► snowflake_enabled ─► load_snowflake ─► dbt_build_snowflake
 ```
 
@@ -114,9 +143,9 @@ simulate ─► load_duckdb ─► dbt_build ─► train_scorer ─► evaluate
 | `games` | 1000 | Games to simulate in this run |
 | `lineup` | `R,W,R,R` | Bots for the simulated games |
 | `bot_games`, `opponents` | 500, `R` | Evaluation games for the quality gate |
-| `min_ci_low` | 0.30 | The run fails if the bot's 95% CI lower end is below this (chance is 0.25) |
+| `min_ci_low` | 0.70 | The run fails if the bot's 95% CI lower end is below this (chance is 0.25; the old scorer bot won 76%) |
 | `snowflake` | false | Also load and build on Snowflake; otherwise that branch is skipped |
-| `raw_dir`, `db`, `scorer` | `data/raw`, `warehouse/hexstrat.duckdb`, `artifacts/placement_scorer.json` | Paths, relative to the repo root |
+| `raw_dir`, `db`, `model` | `data/raw`, `warehouse/hexstrat.duckdb`, `artifacts/placement_model.joblib` | Paths, relative to the repo root |
 
 **Retries can't duplicate data.** Airflow retries failed tasks, so every task is safe to run twice:
 
@@ -125,9 +154,9 @@ simulate ─► load_duckdb ─► dbt_build ─► train_scorer ─► evaluate
 - `max_active_runs=1`, since DuckDB allows one writer at a time.
 - `load_snowflake` is a full refresh (`create or replace`), so it's retry-safe as is.
 
-**Quality gate.** `evaluate_bot` runs `hexstrat.bot --min-ci-low`, which exits with status 1 when the win-rate interval's lower end is below the threshold. A retrained scorer that plays worse fails the run.
+**Quality gate.** `evaluate_bot` runs `hexstrat.bot --min-ci-low`, which exits with status 1 when the win-rate interval's lower end is below the threshold. A retrained model that plays clearly worse than the old scorer fails the run.
 
-**Verified** with `dags test` against a separate warehouse, 1,000 games per run: all five DuckDB tasks succeeded and both Snowflake tasks were skipped. dbt passed 26 of 26, the scorer's held-out AUC was 0.68, and the bot won 73% of 300 games against random bots. Loading the same run again left exactly the same rows (842,482 moves), and a second DAG run added a second run with its own seed. The Snowflake branch hasn't been run from Airflow yet.
+**Verified** with `dags test` against a separate warehouse, 1,000 games per run: all five DuckDB tasks succeeded and both Snowflake tasks were skipped. dbt passed 26 of 26, the scorer's held-out AUC was 0.68, and the bot won 73% of 300 games against random bots. Loading the same run again left exactly the same rows (842,482 moves), and a second DAG run added a second run with its own seed. The Snowflake branch hasn't been run from Airflow yet. After the switch to the placement model, a 2,000-game run on a fresh warehouse passed dbt (34 of 34) and the gate: logistic regression won cross-validation on that smaller dataset, and the bot won 89% of 300 games.
 
 ### Setup
 

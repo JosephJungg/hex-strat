@@ -1,4 +1,5 @@
     with filtered as (select
+        run_id,
         game_id, 
         player, 
         seat,
@@ -12,6 +13,7 @@
     )
 
     SELECT 
+    f.run_id,
     f.game_id,
     f.node_id,
     f.player,
